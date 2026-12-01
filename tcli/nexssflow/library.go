@@ -36,8 +36,16 @@ func Bundle(opts map[string]string) compiler.Bundle {
 				return b.Route(tcli.RootCommand(strings.TrimSpace(raw)))
 			}),
 			compiler.String("cli", func(b *action.Builder[any, any], raw string) *action.Builder[any, any] {
-				cmd, desc, _ := strings.Cut(raw, ":")
-				return b.Route(tcli.Command(strings.TrimSpace(cmd), strings.TrimSpace(desc)))
+				commandSpec, desc, _ := strings.Cut(raw, ":")
+				commands := strings.Split(commandSpec, "|")
+				cmd := strings.TrimSpace(commands[0])
+				aliases := make([]string, 0, len(commands)-1)
+				for _, alias := range commands[1:] {
+					if alias = strings.TrimSpace(alias); alias != "" {
+						aliases = append(aliases, alias)
+					}
+				}
+				return b.Route(tcli.Command(cmd, strings.TrimSpace(desc)).WithAliases(aliases...))
 			}),
 		},
 		WrapPipeline: wrapPipelineRequestSchemas,

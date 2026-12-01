@@ -23,6 +23,14 @@ const pipelineCLI = `
 tcli.listen
 `
 
+const pipelineCLIWithAlias = `
+@pipeline pack:cli="pack|p:Package source context"
+  "pack-ran"
+@end
+
+tcli.listen
+`
+
 func executeCLIFlow(
 	t *testing.T,
 	source string,
@@ -73,6 +81,28 @@ func TestListenAutoDiscoversPipelineCommandHelp(t *testing.T) {
 		t.Fatalf("runner.Execute() error = %v; stderr: %s", err, stderr)
 	}
 	for _, want := range []string{"Command: pack", "Package source context", "Usage:"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("help output %q does not contain %q", stderr, want)
+		}
+	}
+}
+
+func TestListenAutoDiscoversAndRunsPipelineCommandAlias(t *testing.T) {
+	stdout, stderr, err := executeCLIFlow(t, pipelineCLIWithAlias, nil, "p")
+	if err != nil {
+		t.Fatalf("runner.Execute() error = %v; stderr: %s", err, stderr)
+	}
+	if got := strings.TrimSpace(stdout); got != "pack-ran" {
+		t.Fatalf("stdout = %q, want %q", got, "pack-ran")
+	}
+}
+
+func TestListenPipelineCommandAliasAppearsInHelp(t *testing.T) {
+	_, stderr, err := executeCLIFlow(t, pipelineCLIWithAlias, nil, "p", "--help")
+	if err != nil {
+		t.Fatalf("runner.Execute() error = %v; stderr: %s", err, stderr)
+	}
+	for _, want := range []string{"Aliases:", "p", "Package source context"} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("help output %q does not contain %q", stderr, want)
 		}

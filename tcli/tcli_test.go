@@ -3,6 +3,7 @@ package tcli_test
 import (
 	"bytes"
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -63,8 +64,10 @@ func TestTCLI_RootRoutePreservesFlagsAndPositionals(t *testing.T) {
 		Repos []string `cli:",positional"`
 	}
 	var captured RepoPeekRequest
-	root := action.New("repopeek.root", func(_ context.Context, req RepoPeekRequest) (string, error) {
+	var invocation tcli.CLIInvocation
+	root := action.New("repopeek.root", func(ctx context.Context, req RepoPeekRequest) (string, error) {
 		captured = req
+		invocation, _ = tcli.InvocationFromContext(ctx)
 		return "ok", nil
 	}).Route(tcli.RootCommand("Inspect repositories")).Build()
 
@@ -82,12 +85,67 @@ func TestTCLI_RootRoutePreservesFlagsAndPositionals(t *testing.T) {
 	if !captured.View1 || captured.File != "repos.txt" {
 		t.Fatalf("captured flags = %+v, want view1 and file", captured)
 	}
+	wantInvocationArgs := []string{"--view1", "-f", "repos.txt", "github.com/nexssp/repo", "owner/other"}
+	if invocation.Command != "" || !reflect.DeepEqual(invocation.Args, wantInvocationArgs) {
+		t.Fatalf("invocation = %+v, want default route and complete bound args", invocation)
+	}
 	wantRepos := []string{"github.com/nexssp/repo", "owner/other"}
 	if len(captured.Repos) != len(wantRepos) || captured.Repos[0] != wantRepos[0] || captured.Repos[1] != wantRepos[1] {
 		t.Fatalf("captured repos = %#v, want %#v", captured.Repos, wantRepos)
 	}
 	if got := strings.TrimSpace(stdout.String()); got != "ok" {
 		t.Fatalf("stdout = %q, want %q", got, "ok")
+	}
+}
+
+func TestTCLI_InvocationContextRecordsAliasAndBoundArgs(t *testing.T) {
+	t.Parallel()
+
+	var invocation tcli.CLIInvocation
+	type PackArgs struct {
+		Quiet bool `cli:"quiet"`
+	}
+	pack := action.New("srcpack.pack", func(ctx context.Context, _ PackArgs) (string, error) {
+		invocation, _ = tcli.InvocationFromContext(ctx)
+		return "packed", nil
+	}).Route(tcli.Command("pack", "Package code").WithAliases("p")).Route(tcli.RootCommand("Selector-first pack input")).Build()
+
+	var stdout, stderr bytes.Buffer
+	cli := tcli.New(tcli.WithArgs("p", "--quiet"), tcli.WithOutput(&stdout, &stderr))
+	cli.Mount([]action.AnyAction{pack})
+	if _, err := cli.Do(context.Background(), nil); err != nil {
+		t.Fatalf("Do() error = %v; stderr: %s", err, stderr.String())
+	}
+	if invocation.Command != "p" || invocation.Route != "pack" || !reflect.DeepEqual(invocation.Args, []string{"--quiet"}) {
+		t.Fatalf("invocation = %+v, want alias p, canonical route pack, and its remaining args", invocation)
+	}
+
+	invocation = tcli.CLIInvocation{}
+	cli = tcli.New(tcli.WithArgs("--quiet"), tcli.WithOutput(&stdout, &stderr))
+	cli.Mount([]action.AnyAction{pack})
+	if _, err := cli.Do(context.Background(), nil); err != nil {
+		t.Fatalf("default-route Do() error = %v; stderr: %s", err, stderr.String())
+	}
+	if invocation.Command != "" || invocation.Route != "pack" || !reflect.DeepEqual(invocation.Args, []string{"--quiet"}) {
+		t.Fatalf("default-route invocation = %+v, want canonical route pack and all bound args", invocation)
+	}
+}
+
+func TestTCLI_BareHelpUsesDeclaredHelpAlias(t *testing.T) {
+	t.Parallel()
+
+	help := action.New("app.usage", func(context.Context, struct{}) (string, error) {
+		return "full reference", nil
+	}).Route(tcli.Command("usage", "Show full reference").WithAliases("help")).Build()
+
+	var stdout, stderr bytes.Buffer
+	cli := tcli.New(tcli.WithArgs("help"), tcli.WithOutput(&stdout, &stderr))
+	cli.Mount([]action.AnyAction{help})
+	if _, err := cli.Do(context.Background(), nil); err != nil {
+		t.Fatalf("Do() error = %v; stderr: %s", err, stderr.String())
+	}
+	if got := strings.TrimSpace(stdout.String()); got != "full reference" {
+		t.Fatalf("stdout = %q, want the command-owned help reference", got)
 	}
 }
 
@@ -115,7 +173,7 @@ func TestTCLI_NamedCommandTakesPrecedenceOverRootRoute(t *testing.T) {
 func TestTCLI_NilOptionSafety(t *testing.T) {
 	t.Parallel()
 
-	// Should not panic when nil option is passed
+	// Should not panic when nil option is passed.
 	cli := tcli.New(nil)
 	if cli == nil {
 		t.Fatal("expected non-nil cli instance")

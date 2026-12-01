@@ -103,7 +103,20 @@ func (t *Transport) Do(ctx context.Context, _ any) (any, error) {
 	}
 
 	cmdArg := t.args[0]
-	if cmdArg == "--help" || cmdArg == "-h" || cmdArg == "help" {
+	if cmdArg == "--help" || cmdArg == "-h" {
+		return t.handleHelpCommand()
+	}
+	if cmdArg == "help" {
+		if len(t.args) == 1 {
+			helpAction, err := t.findAction(cmdArg)
+			if err != nil {
+				fmt.Fprintf(t.stderr, "Error: %v\n", err)
+				return nil, err
+			}
+			if helpAction != nil {
+				return t.executeAction(ctx, helpAction, nil, cmdArg)
+			}
+		}
 		return t.handleHelpCommand()
 	}
 
@@ -123,7 +136,7 @@ func (t *Transport) Do(ctx context.Context, _ any) (any, error) {
 			t.PrintCommandHelp(targetAction)
 			return nil, nil //nolint:nilnil // one-shot CLI: help shown, no structured result to return
 		}
-		return t.executeAction(ctx, targetAction, t.args)
+		return t.executeAction(ctx, targetAction, t.args, "")
 	}
 
 	// Intercept sub-command help (e.g. `srcpack pack --help`, `srcpack arch -h`)
@@ -132,7 +145,7 @@ func (t *Transport) Do(ctx context.Context, _ any) (any, error) {
 		return nil, nil //nolint:nilnil // one-shot CLI: help shown, no structured result to return
 	}
 
-	return t.executeAction(ctx, targetAction, t.args[1:])
+	return t.executeAction(ctx, targetAction, t.args[1:], cmdArg)
 }
 
 func (t *Transport) validateCommandBindings() error {
@@ -209,7 +222,8 @@ func hasHelpFlag(args []string) bool {
 }
 
 // executeAction resolves, decodes, and runs the target action, then renders its result.
-func (t *Transport) executeAction(ctx context.Context, targetAction action.AnyAction, args []string) (any, error) {
+func (t *Transport) executeAction(ctx context.Context, targetAction action.AnyAction, args []string, command string) (any, error) {
+	ctx = withCLIInvocation(ctx, CLIInvocation{Command: command, Route: canonicalRoute(targetAction, command), Args: args})
 	ex, ok := targetAction.(action.Executable)
 	if !ok {
 		return nil, xerr.Internal("action is not executable")
@@ -235,6 +249,29 @@ func (t *Transport) executeAction(ctx context.Context, targetAction action.AnyAc
 	}
 
 	return res, nil
+}
+
+func canonicalRoute(targetAction action.AnyAction, command string) string {
+	if targetAction == nil {
+		return command
+	}
+	var defaultRoute string
+	for _, binding := range targetAction.GetBindings() {
+		cliBinding, ok := binding.(CLIBinding)
+		if !ok || cliBinding.Default {
+			continue
+		}
+		if command == cliBinding.Command || slices.Contains(cliBinding.Aliases, command) {
+			return cliBinding.Command
+		}
+		if defaultRoute == "" {
+			defaultRoute = cliBinding.Command
+		}
+	}
+	if command == "" {
+		return defaultRoute
+	}
+	return command
 }
 
 // renderResult prints the action result to stdout using the transport's codec.

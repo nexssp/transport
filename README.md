@@ -190,12 +190,14 @@ thttp.listen
 ```
 
 ```
-@require github.com/nexssp/transport/tcli/nexssflow
-@pipeline hello:cli="hello:Greet someone"
+	@require github.com/nexssp/transport/tcli@v0.24.0
+@pipeline hello:cli="hello|hi:Greet someone"
   "Hello, Julia"
 @end
 tcli.listen
 ```
+
+In `:cli`, separate the command and any aliases with `|`, followed by `:` and the help description. Use `:cli-root="..."` to bind a default route for inputs that do not begin with a named command.
 
 ```
 @require github.com/nexssp/transport/tbus/nexssflow
