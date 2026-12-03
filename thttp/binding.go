@@ -2,6 +2,28 @@ package thttp
 
 import "net/http"
 
+// SecretHeaderBinding injects a sensitive HTTP header into a decoded request map or struct field.
+type SecretHeaderBinding struct {
+	Header string
+	Field  string
+}
+
+func (b SecretHeaderBinding) String() string { return "secret header " + b.Header + " -> " + b.Field }
+
+func secretHeaderBindingValue(binding any) (SecretHeaderBinding, bool) {
+	switch value := binding.(type) {
+	case SecretHeaderBinding:
+		return value, true
+	case *SecretHeaderBinding:
+		if value != nil {
+			return *value, true
+		}
+		return SecretHeaderBinding{}, true
+	default:
+		return SecretHeaderBinding{}, false
+	}
+}
+
 type HTTPRoute struct {
 	Method string
 	Path   string

@@ -182,7 +182,7 @@ func (t *Transport) Mount(actions []action.AnyAction) {
 		for _, b := range act.GetBindings() {
 			switch r := b.(type) {
 			case HTTPRoute:
-				h := t.httpHandler(ex, meta, modeTyped)
+				h := t.httpHandler(ex, meta, modeTyped, secretHeaderFor(act))
 				if meta != nil && meta.Idempotency.Enabled && t.idemStore != nil {
 					h = withIdempotency(t.idemStore, meta.Idempotency, h, t.maxIdemRespBytes)
 				}
@@ -336,4 +336,13 @@ func formatPattern(method, path string) string {
 		return path
 	}
 	return method + " " + path
+}
+
+func secretHeaderFor(act action.AnyAction) *SecretHeaderBinding {
+	for _, binding := range act.GetBindings() {
+		if b, ok := secretHeaderBindingValue(binding); ok {
+			return &b
+		}
+	}
+	return nil
 }

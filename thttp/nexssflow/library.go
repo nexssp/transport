@@ -187,6 +187,21 @@ func Bundle(opts map[string]string) compiler.Bundle {
 				method, path := parseRoutePattern(raw, http.MethodPost)
 				return b.Route(thttp.StreamRoute(method, path))
 			}),
+			{
+				Name: "secret_header", ValueKind: compiler.ModifierKindString,
+				ApplyTarget: func(target action.AnyAction, b *action.Builder[any, any], raw string) error {
+					name, field, ok := strings.Cut(raw, "=")
+					if !ok || !strings.EqualFold(name, "Authorization") || !validSecretField(field) {
+						return errors.New("invalid :secret_header modifier (expected Authorization=field_name)")
+					}
+					resolvedField, err := resolveSecretHeaderField(target, field)
+					if err != nil {
+						return err
+					}
+					b.Route(thttp.SecretHeaderBinding{Header: http.CanonicalHeaderKey("Authorization"), Field: resolvedField})
+					return nil
+				},
+			},
 		},
 		Events: []compiler.EventSpec{
 			{
@@ -197,6 +212,57 @@ func Bundle(opts map[string]string) compiler.Bundle {
 			},
 		},
 	}
+}
+
+func validSecretField(field string) bool {
+	if field == "" {
+		return false
+	}
+	for i, c := range []byte(field) {
+		isLetter := c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+		isDigit := i > 0 && c >= '0' && c <= '9'
+		if !isLetter && c != '_' && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveSecretHeaderField(target action.AnyAction, field string) (string, error) {
+	typed, ok := target.(action.TypedPayload)
+	if !ok {
+		return field, nil
+	}
+	requestType := reflect.TypeOf(typed.ReqPayload())
+	for requestType != nil && requestType.Kind() == reflect.Pointer {
+		requestType = requestType.Elem()
+	}
+	if requestType == nil || requestType.Kind() != reflect.Struct {
+		return field, nil
+	}
+	normalize := func(name string) string {
+		return strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(name))
+	}
+	var match string
+	for requestField := range requestType.Fields() {
+		if !requestField.IsExported() {
+			continue
+		}
+		jsonName, _, _ := strings.Cut(requestField.Tag.Get("json"), ",")
+		matchesJSON := jsonName != "" && jsonName != "-" && jsonName == field
+		matchesGoName := requestField.Name == field || normalize(requestField.Name) == normalize(field)
+		if !matchesJSON && !matchesGoName {
+			continue
+		}
+		if match != "" {
+			return "", errors.New("secret_header field matches multiple request fields")
+		}
+		match = requestField.Name
+	}
+	if match == "" {
+		return "", errors.New("secret_header field does not match an exported request field")
+	}
+	return match, nil
 }
 
 func parseRoutePattern(raw, defaultMethod string) (method, path string) {

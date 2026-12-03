@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"strings"
 
+	"github.com/nexssp/flow/compiler/secret"
 	"github.com/nexssp/kernel/action"
 	"github.com/nexssp/kernel/xctx"
 	"github.com/nexssp/kernel/xerr"
@@ -24,7 +26,7 @@ const (
 )
 
 //nolint:gocyclo // HTTP handler branches mirror request lifecycle and preserve existing codec behavior.
-func (t *Transport) httpHandler(ex action.Executable, meta *action.Meta, mode handlerMode) http.HandlerFunc {
+func (t *Transport) httpHandler(ex action.Executable, meta *action.Meta, mode handlerMode, secretBinding ...*SecretHeaderBinding) http.HandlerFunc {
 	var typedResponse bool
 	if typed, ok := ex.(action.TypedPayload); ok {
 		resType := typed.ResPayload()
@@ -32,6 +34,10 @@ func (t *Transport) httpHandler(ex action.Executable, meta *action.Meta, mode ha
 	}
 
 	return func(writer http.ResponseWriter, request *http.Request) {
+		var binding *SecretHeaderBinding
+		if len(secretBinding) > 0 {
+			binding = secretBinding[0]
+		}
 		ctx := request.Context()
 		requestID := xctx.RequestIDFrom(ctx)
 		if requestID == "" {
@@ -39,6 +45,13 @@ func (t *Transport) httpHandler(ex action.Executable, meta *action.Meta, mode ha
 		}
 		if requestID != "" {
 			writer.Header().Set(transport.HeaderRequestID, requestID)
+		}
+		if binding != nil {
+			values := request.Header.Values(binding.Header)
+			if len(values) > 1 || len(values) == 1 && strings.TrimSpace(values[0]) == "" {
+				writeActionError(writer, request, t.codec, xerr.BadRequest("invalid secret header"), requestID, http.StatusBadRequest, t.bodyLimitStatus)
+				return
+			}
 		}
 		if executionID := request.Header.Get(transport.HeaderExecutionID); executionID != "" {
 			ctx = action.WithExecutionID(ctx, executionID)
@@ -61,23 +74,34 @@ func (t *Transport) httpHandler(ex action.Executable, meta *action.Meta, mode ha
 			if mode == modeRaw {
 				return nil
 			}
+			decodeAndInject := func() error {
+				if binding == nil {
+					return nil
+				}
+				return injectSecretField(value, binding.Field, request.Header.Get(binding.Header))
+			}
 			if request.Method == http.MethodGet || request.Method == http.MethodHead || request.Method == http.MethodOptions {
 				if err := BindFromTags(value, request); err != nil {
 					return err
 				}
-				return BindMapFromHTTPRequest(value, request)
+				if err := BindMapFromHTTPRequest(value, request); err != nil {
+					return err
+				}
+				return decodeAndInject()
 			}
-			hasBody, err := requestHasBody(request)
-			if err != nil {
-				return err
+			hasBody, bodyErr := requestHasBody(request)
+			if bodyErr != nil {
+				return bodyErr
 			}
 			if !hasBody {
-				if bindErr := BindFromTags(value, request); bindErr != nil {
-					return bindErr
+				if err := BindFromTags(value, request); err != nil {
+					return err
 				}
-				return BindMapFromHTTPRequest(value, request)
+				if err := BindMapFromHTTPRequest(value, request); err != nil {
+					return err
+				}
+				return decodeAndInject()
 			}
-
 			request.Body = http.MaxBytesReader(writer, request.Body, t.maxBodyBytes)
 			mediaType, err := requestMediaType(request)
 			if err != nil {
@@ -95,12 +119,18 @@ func (t *Transport) httpHandler(ex action.Executable, meta *action.Meta, mode ha
 				return err
 			}
 			if decoder, ok := value.(HTTPDecoder); ok {
-				return decoder.FromHTTPRequest(request)
+				if err := decoder.FromHTTPRequest(request); err != nil {
+					return err
+				}
+				return decodeAndInject()
 			}
 			if isFormBody {
-				return nil
+				return decodeAndInject()
 			}
-			return decodeRequestWithMediaType(request, value, t.codec, t.maxBodyBytes, mediaType)
+			if err := decodeRequestWithMediaType(request, value, t.codec, t.maxBodyBytes, mediaType); err != nil {
+				return err
+			}
+			return decodeAndInject()
 		})
 		if err != nil {
 			if mode == modeStream {
@@ -231,4 +261,84 @@ func (writer *trackedResponseWriter) WriteHeader(status int) {
 func (writer *trackedResponseWriter) Write(body []byte) (int, error) {
 	writer.committed = true
 	return writer.ResponseWriter.Write(body)
+}
+
+//nolint:gocyclo // Reflection validation is deliberately explicit to keep writes safe.
+func injectSecretField(target any, field, value string) error {
+	if field == "" {
+		return nil
+	}
+	rv := reflect.ValueOf(target)
+	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return errors.New("thttp: secret header target is not writable")
+	}
+	rv = rv.Elem()
+	dynamicRequest := rv.Kind() == reflect.Interface
+	if rv.Kind() == reflect.Interface {
+		if rv.IsNil() {
+			rv.Set(reflect.ValueOf(make(map[string]any)))
+		}
+		rv = rv.Elem()
+	}
+	secretValue := reflect.ValueOf(secret.New(value))
+	switch rv.Kind() {
+	case reflect.Map:
+		if rv.Type().Key().Kind() != reflect.String || !secretValue.Type().AssignableTo(rv.Type().Elem()) {
+			return errors.New("thttp: secret header target map has an incompatible value type")
+		}
+		if rv.IsNil() {
+			rv.Set(reflect.MakeMap(rv.Type()))
+		}
+		rv.SetMapIndex(reflect.ValueOf(field).Convert(rv.Type().Key()), secretValue)
+		return nil
+	case reflect.Struct:
+		normalize := func(name string) string {
+			return strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(name))
+		}
+		for i := range rv.NumField() {
+			fieldType := rv.Type().Field(i)
+			if fieldType.PkgPath != "" {
+				continue
+			}
+			jsonTag := fieldType.Tag.Get("json")
+			jsonName, _, _ := strings.Cut(jsonTag, ",")
+			var match bool
+			switch {
+			case jsonTag == "-" || jsonName == "":
+				match = normalize(fieldType.Name) == normalize(field)
+			default:
+				match = jsonName == field
+			}
+			if !match {
+				continue
+			}
+			fieldValue := rv.Field(i)
+			if !fieldValue.CanSet() {
+				break
+			}
+			if secretValue.Type().AssignableTo(fieldValue.Type()) {
+				fieldValue.Set(secretValue)
+				return nil
+			}
+			if fieldValue.Kind() == reflect.Pointer && secretValue.Type().AssignableTo(fieldValue.Type().Elem()) {
+				pointer := reflect.New(fieldValue.Type().Elem())
+				pointer.Elem().Set(secretValue)
+				fieldValue.Set(pointer)
+				return nil
+			}
+			return errors.New("thttp: secret header target field has an incompatible type")
+		}
+		return errors.New("thttp: secret header target field is unavailable")
+	case reflect.Interface, reflect.Pointer, reflect.Slice, reflect.String, reflect.UnsafePointer,
+		reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.Array,
+		reflect.Chan, reflect.Func, reflect.Invalid:
+		if dynamicRequest {
+			return xerr.BadRequest("secret header requires an object request")
+		}
+		return errors.New("thttp: secret header target has an unsupported type")
+	default:
+		return errors.New("thttp: secret header target has an unsupported type")
+	}
 }
