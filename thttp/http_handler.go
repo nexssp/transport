@@ -61,6 +61,8 @@ func (t *Transport) httpHandler(ex action.Executable, meta *action.Meta, mode ha
 		if traceID != "" || spanID != "" {
 			ctx = action.WithTraceContext(ctx, traceID, spanID)
 		}
+		request = request.WithContext(ctx)
+		ctx = transport.WithHTTPExchange(ctx, request, writer)
 		if mode == modeRaw {
 			ctx = WithRawHTTPRequest(ctx, request.WithContext(ctx))
 		}

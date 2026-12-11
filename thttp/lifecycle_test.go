@@ -99,10 +99,16 @@ func TestDoGracefullyDrainsInFlightRequest(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	requestContextDone := make(chan error, 1)
 	transport := New(addr)
-	transport.Mux().HandleFunc("GET /block", func(w http.ResponseWriter, _ *http.Request) {
+	transport.Mux().HandleFunc("GET /block", func(w http.ResponseWriter, request *http.Request) {
 		close(entered)
-		<-release
+		select {
+		case <-request.Context().Done():
+			requestContextDone <- request.Context().Err()
+		case <-release:
+			requestContextDone <- nil
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 
@@ -148,8 +154,21 @@ func TestDoGracefullyDrainsInFlightRequest(t *testing.T) {
 		t.Fatalf("Do returned before the active handler drained: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
+	select {
+	case err := <-requestContextDone:
+		t.Fatalf("active request context ended before drain was released: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
 
 	close(release)
+	select {
+	case err := <-requestContextDone:
+		if err != nil {
+			t.Fatalf("request context error after drain release: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("request context did not finish after drain release")
+	}
 	select {
 	case err := <-requestDone:
 		if err != nil {

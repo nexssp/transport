@@ -34,6 +34,7 @@ type Config struct {
 	MaxConcurrentRequests int           `nflow:"max_concurrent_requests"`
 	RateLimitRPS          float64       `nflow:"rate_limit_rps"`
 	RateLimitBurst        int           `nflow:"rate_limit_burst"`
+	MiddlewareProviders   string        `nflow:"middleware_providers"`
 }
 
 // RuntimeConfig overrides bundle-level server settings for one listener
@@ -70,6 +71,10 @@ func runtimeConfigFromContext(ctx context.Context) RuntimeConfig {
 	}
 	cfg, _ := runtimeConfigKey.From(ctx)
 	return cfg
+}
+
+func combineMiddlewares(existing, additional []func(http.Handler) http.Handler) []func(http.Handler) http.Handler {
+	return append(slices.Clone(existing), additional...)
 }
 
 func configuredRateLimit(requestsPerSecond float64, burst int) (func(http.Handler) http.Handler, error) {
@@ -171,9 +176,14 @@ func Bundle(opts map[string]string) compiler.Bundle {
 	if err != nil {
 		panic(err)
 	}
+	requiredServices, err := middlewareProviderSlots(cfg.MiddlewareProviders)
+	if err != nil {
+		panic(err)
+	}
 	return compiler.Bundle{
-		ID:        "thttp",
-		Libraries: []action.Library{Library(cfg)},
+		ID:               "thttp",
+		Libraries:        []action.Library{Library(cfg)},
+		RequiredServices: requiredServices,
 		Modifiers: []compiler.Modifier{
 			compiler.String("route", func(b *action.Builder[any, any], raw string) *action.Builder[any, any] {
 				method, path := parseRoutePattern(raw, http.MethodPost)
@@ -416,6 +426,12 @@ func listenTriggerAction(cfg Config) action.AnyAction {
 		}
 
 		runtime := runtimeConfigFromContext(ctx)
+		middlewares, err := configuredHTTPMiddlewares(ctx, cfg.MiddlewareProviders)
+		if err != nil {
+			return nil, err
+		}
+		runtime.Middlewares = combineMiddlewares(runtime.Middlewares, middlewares)
+		ctx = WithRuntimeConfig(ctx, runtime)
 		addr := runtime.Addr
 		if addr == "" {
 			addr = resolved.addr

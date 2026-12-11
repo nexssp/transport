@@ -225,9 +225,12 @@ func (t *Transport) Do(ctx context.Context, _ any) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("http server crash: %w", err)
 	}
+	requestContext, cancelRequestContext := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRequestContext()
 	server := &http.Server{
 		Addr:              t.addr,
 		Handler:           t.Handler(),
+		BaseContext:       func(net.Listener) context.Context { return requestContext },
 		ReadHeaderTimeout: t.readHeaderTimeout,
 		ReadTimeout:       t.readTimeout,
 		WriteTimeout:      t.writeTimeout,
@@ -268,6 +271,8 @@ func (t *Transport) Do(ctx context.Context, _ any) (any, error) {
 
 	select {
 	case err := <-serveErr:
+		cancelRequestContext()
+		_ = server.Close()
 		<-serveDone
 		return nil, err
 	case <-ctx.Done():
@@ -276,10 +281,12 @@ func (t *Transport) Do(ctx context.Context, _ any) (any, error) {
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
+		cancelRequestContext()
 		_ = server.Close()
 		<-serveDone
 		return nil, fmt.Errorf("http server graceful shutdown failed: %w", err)
 	}
+	cancelRequestContext()
 	<-serveDone
 	return nil, ctx.Err()
 }

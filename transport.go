@@ -20,6 +20,32 @@ const (
 	HeaderSpanID      = "X-Span-ID"
 )
 
+type httpExchangeContextKey struct{}
+
+// HTTPExchange carries the live request and response writer for one HTTP
+// dispatch. It is request-scoped and must not be retained or serialized.
+type HTTPExchange struct {
+	Request  *http.Request
+	Response http.ResponseWriter
+}
+
+// WithHTTPExchange attaches an HTTP exchange to ctx.
+func WithHTTPExchange(ctx context.Context, request *http.Request, response http.ResponseWriter) context.Context {
+	if ctx == nil || request == nil || response == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, httpExchangeContextKey{}, HTTPExchange{Request: request, Response: response})
+}
+
+// HTTPExchangeFromContext returns the request-scoped HTTP exchange, if present.
+func HTTPExchangeFromContext(ctx context.Context) (HTTPExchange, bool) {
+	if ctx == nil {
+		return HTTPExchange{}, false
+	}
+	exchange, ok := ctx.Value(httpExchangeContextKey{}).(HTTPExchange)
+	return exchange, ok && exchange.Request != nil && exchange.Response != nil
+}
+
 // Transport defines the universal lifecycle and routing contract for protocol listeners.
 type Transport interface {
 	fmt.Stringer
