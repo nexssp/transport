@@ -2,9 +2,12 @@ package tworker
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/nexssp/kernel/xctx"
+
+	"github.com/nexssp/transport"
 )
 
 const (
@@ -35,6 +38,10 @@ type Options struct {
 	// default action.ExponentialBackoff(1s, 30s) policy.
 	Backoff  func(attempt int) time.Duration
 	OnStatus func(WorkerStatus)
+	Logger   *slog.Logger
+	// DiagnosticExtractor supplies optional scrubbed diagnostics. It must fail
+	// closed when no active scrubber is available in the execution context.
+	DiagnosticExtractor transport.DiagnosticExtractor
 }
 
 var optionsContextKey = xctx.NewKey[Options]("transport.tworker.options")

@@ -3,7 +3,7 @@ package thttp
 import (
 	"context"
 	"errors"
-	"log/slog"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
@@ -14,7 +14,6 @@ import (
 	"github.com/nexssp/kernel/xerr"
 
 	"github.com/nexssp/transport"
-	"github.com/nexssp/transport/codec"
 )
 
 type handlerMode uint8
@@ -25,7 +24,6 @@ const (
 	modeStream
 )
 
-//nolint:gocyclo // HTTP handler branches mirror request lifecycle and preserve existing codec behavior.
 func (t *Transport) httpHandler(ex action.Executable, meta *action.Meta, mode handlerMode, secretBinding ...*SecretHeaderBinding) http.HandlerFunc {
 	var typedResponse bool
 	if typed, ok := ex.(action.TypedPayload); ok {
@@ -49,7 +47,7 @@ func (t *Transport) httpHandler(ex action.Executable, meta *action.Meta, mode ha
 		if binding != nil {
 			values := request.Header.Values(binding.Header)
 			if len(values) > 1 || len(values) == 1 && strings.TrimSpace(values[0]) == "" {
-				writeActionError(writer, request, t.codec, xerr.BadRequest("invalid secret header"), requestID, http.StatusBadRequest, t.bodyLimitStatus)
+				t.writeActionError(writer, request, xerr.BadRequest("invalid secret header"), requestID, http.StatusBadRequest, actionName(meta))
 				return
 			}
 		}
@@ -73,128 +71,163 @@ func (t *Transport) httpHandler(ex action.Executable, meta *action.Meta, mode ha
 		}
 
 		result, err := ex.ExecuteDecoded(ctx, func(value any) error {
-			if mode == modeRaw {
-				return nil
-			}
-			decodeAndInject := func() error {
-				if binding == nil {
-					return nil
-				}
-				return injectSecretField(value, binding.Field, request.Header.Get(binding.Header))
-			}
-			if request.Method == http.MethodGet || request.Method == http.MethodHead || request.Method == http.MethodOptions {
-				if err := BindFromTags(value, request); err != nil {
-					return err
-				}
-				if err := BindMapFromHTTPRequest(value, request); err != nil {
-					return err
-				}
-				return decodeAndInject()
-			}
-			hasBody, bodyErr := requestHasBody(request)
-			if bodyErr != nil {
-				return bodyErr
-			}
-			if !hasBody {
-				if err := BindFromTags(value, request); err != nil {
-					return err
-				}
-				if err := BindMapFromHTTPRequest(value, request); err != nil {
-					return err
-				}
-				return decodeAndInject()
-			}
-			request.Body = http.MaxBytesReader(writer, request.Body, t.maxBodyBytes)
-			mediaType, err := requestMediaType(request)
-			if err != nil {
-				return err
-			}
-			isFormBody := mediaType == "application/x-www-form-urlencoded" || mediaType == "multipart/form-data"
-			if isFormBody {
-				if err := decodeRequestWithMediaType(request, value, t.codec, t.maxBodyBytes, mediaType); err != nil {
-					return err
-				}
-			} else if err := BindFromTags(value, request); err != nil {
-				return err
-			}
-			if err := BindMapFromHTTPRequest(value, request); err != nil {
-				return err
-			}
-			if decoder, ok := value.(HTTPDecoder); ok {
-				if err := decoder.FromHTTPRequest(request); err != nil {
-					return err
-				}
-				return decodeAndInject()
-			}
-			if isFormBody {
-				return decodeAndInject()
-			}
-			if err := decodeRequestWithMediaType(request, value, t.codec, t.maxBodyBytes, mediaType); err != nil {
-				return err
-			}
-			return decodeAndInject()
+			return t.decodeHTTPRequest(writer, request, binding, mode, value)
 		})
 		if err != nil {
-			if mode == modeStream {
-				publicErr := xerr.From(err).Public(requestID)
-				if writeErr := streamWriter.WriteEvent(ctx, StreamEvent{Type: "error", Error: publicErr}); writeErr != nil {
-					slog.DebugContext(ctx, "thttp: stream error event could not be written", "error", writeErr, "action", actionName(meta), "request_id", requestID)
-				}
-				return
-			}
-			if mode == modeRaw {
-				slog.ErrorContext(ctx, "thttp: raw HTTP action failed", "error", err, "action", actionName(meta), "request_id", requestID)
-				http.Error(writer, "internal server error", http.StatusInternalServerError)
-				return
-			}
-			if unsupported, ok := errors.AsType[*unsupportedContentTypeError](err); ok {
-				err = &xerr.AppError{Kind: xerr.KindUnsupportedMediaType, Message: unsupported.Error()}
-			}
-			writeActionError(writer, request, t.codec, err, requestID, 0, t.bodyLimitStatus)
+			t.handleActionError(ctx, writer, request, meta, mode, streamWriter, requestID, err)
 			return
 		}
 
-		if mode == modeRaw {
-			tracked := &trackedResponseWriter{ResponseWriter: writer}
-			writeRawHTTPResponse(ctx, tracked, result, actionName(meta))
-			return
-		}
-		if mode == modeStream {
-			if writeErr := streamWriter.WriteEvent(ctx, StreamEvent{Type: "done", Result: result}); writeErr != nil {
-				slog.DebugContext(ctx, "thttp: stream completion event could not be written", "error", writeErr, "action", actionName(meta), "request_id", requestID)
-			}
-			return
-		}
-
-		if typedResponse {
-			fallback := http.StatusOK
-			if meta != nil && meta.SuccessStatus != 0 {
-				fallback = meta.SuccessStatus
-			}
-			tracked := &trackedResponseWriter{ResponseWriter: writer}
-			if err := writeTypedHTTPResponse(tracked, result, fallback, request.Method); err != nil {
-				slog.ErrorContext(ctx, "thttp: write typed HTTP response", "error", err, "action", actionName(meta), "request_id", requestID)
-				if !tracked.committed {
-					http.Error(writer, "internal server error", http.StatusInternalServerError)
-					return
-				}
-			}
-			return
-		}
-
-		writer.Header().Set("Content-Type", t.codec.ContentType())
-		status := http.StatusOK
-		if meta != nil && meta.SuccessStatus != 0 {
-			status = meta.SuccessStatus
-		}
-		writer.WriteHeader(status)
-		if encodeErr := t.codec.NewEncoder(writer).Encode(result); encodeErr != nil {
-			slog.ErrorContext(ctx, "thttp: write HTTP response", "error", encodeErr, "action", actionName(meta), "request_id", requestID)
-		}
+		t.writeHTTPResult(ctx, writer, request, meta, mode, streamWriter, requestID, typedResponse, result)
 	}
 }
 
-func writeRawHTTPResponse(ctx context.Context, writer http.ResponseWriter, result any, name string) {
+func (t *Transport) writeHTTPResult(ctx context.Context, writer http.ResponseWriter, request *http.Request, meta *action.Meta, mode handlerMode, streamWriter *httpStreamEventWriter, requestID string, typedResponse bool, result any) {
+	if mode == modeRaw {
+		tracked := &trackedResponseWriter{ResponseWriter: writer}
+		t.writeRawHTTPResponse(ctx, tracked, result, actionName(meta))
+		return
+	}
+	if mode == modeStream {
+		if writeErr := streamWriter.WriteEvent(ctx, StreamEvent{Type: "done", Result: result}); writeErr != nil {
+			t.loggerForRequest().DebugContext(ctx, "thttp: stream completion event could not be written", correlatedHTTPErrorLogAttrs(ctx, actionName(meta), writeErr, requestID)...)
+		}
+		return
+	}
+	if typedResponse {
+		fallback := http.StatusOK
+		if meta != nil && meta.SuccessStatus != 0 {
+			fallback = meta.SuccessStatus
+		}
+		tracked := &trackedResponseWriter{ResponseWriter: writer}
+		if err := writeTypedHTTPResponse(tracked, result, fallback, request.Method); err != nil {
+			t.loggerForRequest().ErrorContext(ctx, "thttp: write typed HTTP response", correlatedHTTPErrorLogAttrs(ctx, actionName(meta), err, requestID)...)
+			if !tracked.committed {
+				http.Error(writer, "internal server error", http.StatusInternalServerError)
+				return
+			}
+		}
+		return
+	}
+
+	writer.Header().Set("Content-Type", t.codec.ContentType())
+	status := http.StatusOK
+	if meta != nil && meta.SuccessStatus != 0 {
+		status = meta.SuccessStatus
+	}
+	writer.WriteHeader(status)
+	if encodeErr := t.codec.NewEncoder(writer).Encode(result); encodeErr != nil {
+		t.loggerForRequest().ErrorContext(ctx, "thttp: write HTTP response", correlatedHTTPErrorLogAttrs(ctx, actionName(meta), encodeErr, requestID)...)
+	}
+}
+
+func (t *Transport) decodeHTTPRequest(writer http.ResponseWriter, request *http.Request, binding *SecretHeaderBinding, mode handlerMode, value any) error {
+	if mode == modeRaw {
+		return nil
+	}
+	if request.Method == http.MethodGet || request.Method == http.MethodHead || request.Method == http.MethodOptions {
+		return bindHTTPRequestParameters(value, request, binding)
+	}
+	hasBody, bodyErr := requestHasBody(request)
+	if bodyErr != nil {
+		return bodyErr
+	}
+	if !hasBody {
+		return bindHTTPRequestParameters(value, request, binding)
+	}
+	request.Body = http.MaxBytesReader(writer, request.Body, t.maxBodyBytes)
+	mediaType, err := requestMediaType(request)
+	if err != nil {
+		return err
+	}
+	isFormBody := mediaType == "application/x-www-form-urlencoded" || mediaType == "multipart/form-data"
+	if isFormBody {
+		if err := decodeRequestWithMediaType(request, value, t.codec, t.maxBodyBytes, mediaType); err != nil {
+			return err
+		}
+	} else if err := BindFromTags(value, request); err != nil {
+		return err
+	}
+	if err := BindMapFromHTTPRequest(value, request); err != nil {
+		return err
+	}
+	if decoder, ok := value.(HTTPDecoder); ok {
+		if err := decoder.FromHTTPRequest(request); err != nil {
+			return err
+		}
+		return injectHTTPSecret(value, request, binding)
+	}
+	if isFormBody {
+		return injectHTTPSecret(value, request, binding)
+	}
+	if err := decodeRequestWithMediaType(request, value, t.codec, t.maxBodyBytes, mediaType); err != nil {
+		return err
+	}
+	return injectHTTPSecret(value, request, binding)
+}
+
+func bindHTTPRequestParameters(value any, request *http.Request, binding *SecretHeaderBinding) error {
+	if err := BindFromTags(value, request); err != nil {
+		return err
+	}
+	if err := BindMapFromHTTPRequest(value, request); err != nil {
+		return err
+	}
+	return injectHTTPSecret(value, request, binding)
+}
+
+func injectHTTPSecret(value any, request *http.Request, binding *SecretHeaderBinding) error {
+	if binding == nil {
+		return nil
+	}
+	return injectSecretField(value, binding.Field, request.Header.Get(binding.Header))
+}
+
+func (t *Transport) handleActionError(
+	ctx context.Context,
+	writer http.ResponseWriter,
+	request *http.Request,
+	meta *action.Meta,
+	mode handlerMode,
+	streamWriter *httpStreamEventWriter,
+	requestID string,
+	err error,
+) {
+	actionLabel := actionName(meta)
+	if mode == modeStream {
+		status, normalizedErr := normalizeBodyLimitError(err, t.bodyLimitStatus)
+		logAttrs := httpErrorLogAttrsForStatus(status, actionLabel, request, normalizedErr)
+		publicErr, _ := presentHTTPError(ctx, normalizedErr, requestID, status, t.errorPresenter, t.loggerForRequest(), logAttrs...)
+		if writeErr := streamWriter.WriteEvent(ctx, StreamEvent{Type: "error", Error: publicErr}); writeErr != nil {
+			t.loggerForRequest().DebugContext(ctx, "thttp: stream error event could not be written", correlatedHTTPErrorLogAttrs(ctx, actionLabel, writeErr, requestID)...)
+		}
+		return
+	}
+	if mode == modeRaw {
+		status, normalizedErr := normalizeBodyLimitError(err, t.bodyLimitStatus)
+		publicErr, hasDiagnostic := presentHTTPError(ctx, normalizedErr, requestID, status, t.errorPresenter, t.loggerForRequest(), httpErrorLogAttrsForStatus(status, actionLabel, request, normalizedErr)...)
+		if status < http.StatusInternalServerError || hasDiagnostic {
+			writer.Header().Set("Content-Type", t.codec.ContentType())
+			writer.WriteHeader(status)
+			if encodeErr := t.codec.NewEncoder(writer).Encode(publicErr); encodeErr != nil {
+				t.loggerForRequest().ErrorContext(ctx, "thttp: write raw HTTP error response", correlatedHTTPErrorLogAttrs(ctx, actionLabel, encodeErr, requestID)...)
+			}
+			return
+		}
+		message := strings.ToLower(http.StatusText(status))
+		if message == "" {
+			message = "internal server error"
+		}
+		http.Error(writer, message, status)
+		return
+	}
+	if unsupported, ok := errors.AsType[*unsupportedContentTypeError](err); ok {
+		err = &xerr.AppError{Kind: xerr.KindUnsupportedMediaType, Message: unsupported.Error()}
+	}
+	t.writeActionError(writer, request, err, requestID, 0, actionLabel)
+}
+
+func (t *Transport) writeRawHTTPResponse(ctx context.Context, writer http.ResponseWriter, result any, name string) {
 	var response RawHTTPResponse
 	switch value := result.(type) {
 	case RawHTTPResponse:
@@ -202,44 +235,40 @@ func writeRawHTTPResponse(ctx context.Context, writer http.ResponseWriter, resul
 	case *RawHTTPResponse:
 		if value == nil {
 			err := errors.New("raw action returned a nil *RawHTTPResponse")
-			slog.ErrorContext(ctx, "thttp: invalid raw HTTP response", "error", err, "action", name)
+			t.loggerForRequest().ErrorContext(ctx, "thttp: invalid raw HTTP response", correlatedHTTPErrorLogAttrs(ctx, name, err, "")...)
 			http.Error(writer, "internal server error", http.StatusInternalServerError)
 			return
 		}
 		response = *value
 	default:
-		slog.ErrorContext(ctx, "thttp: invalid raw HTTP response type", "type", reflect.TypeOf(result), "action", name)
+		attrs := correlatedHTTPRequestLogAttrs(ctx, name, "")
+		attrs = append(attrs, "response_type", fmt.Sprintf("%T", result))
+		t.loggerForRequest().ErrorContext(ctx, "thttp: invalid raw HTTP response type", attrs...)
 		http.Error(writer, "internal server error", http.StatusInternalServerError)
 		return
 	}
 	if err := response.validate(); err != nil {
-		slog.ErrorContext(ctx, "thttp: invalid raw HTTP response", "error", err, "action", name)
+		t.loggerForRequest().ErrorContext(ctx, "thttp: invalid raw HTTP response", correlatedHTTPErrorLogAttrs(ctx, name, err, "")...)
 		if tracked, ok := writer.(*trackedResponseWriter); !ok || !tracked.committed {
 			http.Error(writer, "internal server error", http.StatusInternalServerError)
 		}
 		return
 	}
 	if err := response.WriteTo(writer); err != nil {
-		slog.ErrorContext(ctx, "thttp: write raw HTTP response", "error", err, "action", name)
+		t.loggerForRequest().ErrorContext(ctx, "thttp: write raw HTTP response", correlatedHTTPErrorLogAttrs(ctx, name, err, "")...)
 	}
 }
 
-func writeActionError(writer http.ResponseWriter, request *http.Request, responseCodec codec.Codec, err error, requestID string, statusOverride, bodyLimitStatus int) {
-	if responseCodec == nil {
-		responseCodec = codec.Default
-	}
-	appErr := xerr.From(err)
-	status := transport.MapToHTTPStatus(appErr.Kind)
-	if maxBytesErr, ok := errors.AsType[*http.MaxBytesError](err); ok && maxBytesErr != nil {
-		status = bodyLimitStatus
-	}
+func (t *Transport) writeActionError(writer http.ResponseWriter, request *http.Request, err error, requestID string, statusOverride int, actionLabel string) {
+	status, err := normalizeBodyLimitError(err, t.bodyLimitStatus)
 	if statusOverride != 0 {
 		status = statusOverride
 	}
-	writer.Header().Set("Content-Type", responseCodec.ContentType())
+	response, _ := presentHTTPError(request.Context(), err, requestID, status, t.errorPresenter, t.loggerForRequest(), httpErrorLogAttrsForStatus(status, actionLabel, request, err)...)
+	writer.Header().Set("Content-Type", t.codec.ContentType())
 	writer.WriteHeader(status)
-	if encodeErr := responseCodec.NewEncoder(writer).Encode(appErr.Public(requestID)); encodeErr != nil {
-		slog.ErrorContext(request.Context(), "thttp: write HTTP error response", "error", encodeErr, "request_id", requestID)
+	if encodeErr := t.codec.NewEncoder(writer).Encode(response); encodeErr != nil {
+		t.loggerForRequest().ErrorContext(request.Context(), "thttp: write HTTP error response", correlatedHTTPErrorLogAttrs(request.Context(), actionLabel, encodeErr, requestID)...)
 	}
 }
 

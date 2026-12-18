@@ -21,12 +21,13 @@ var _ transport.Transport = (*Transport)(nil)
 type Option func(*Transport)
 
 type Transport struct {
-	actions    []action.AnyAction
-	args       []string
-	codec      codec.Codec
-	stdout     io.Writer
-	stderr     io.Writer
-	executable string
+	actions             []action.AnyAction
+	args                []string
+	codec               codec.Codec
+	stdout              io.Writer
+	stderr              io.Writer
+	executable          string
+	diagnosticExtractor transport.DiagnosticExtractor
 }
 
 func New(opts ...Option) *Transport {
@@ -81,6 +82,11 @@ func WithOutput(stdout, stderr io.Writer) Option {
 	}
 }
 
+// WithDiagnosticExtractor supplies an optional safe diagnostic projection.
+func WithDiagnosticExtractor(extractor transport.DiagnosticExtractor) Option {
+	return func(t *Transport) { t.diagnosticExtractor = extractor }
+}
+
 func (t *Transport) CanHandle(b action.Binding) bool {
 	_, ok := b.(CLIBinding)
 	return ok
@@ -94,7 +100,7 @@ func (t *Transport) Mount(actions []action.AnyAction) {
 
 func (t *Transport) Do(ctx context.Context, _ any) (any, error) {
 	if err := t.validateCommandBindings(); err != nil {
-		fmt.Fprintf(t.stderr, "Error: %v\n", err)
+		t.writeError(ctx, err)
 		return nil, err
 	}
 	if len(t.args) == 0 {
@@ -104,33 +110,35 @@ func (t *Transport) Do(ctx context.Context, _ any) (any, error) {
 
 	cmdArg := t.args[0]
 	if cmdArg == "--help" || cmdArg == "-h" {
-		return t.handleHelpCommand()
+		return t.handleHelpCommand(ctx)
 	}
 	if cmdArg == "help" {
 		if len(t.args) == 1 {
 			helpAction, err := t.findAction(cmdArg)
 			if err != nil {
-				fmt.Fprintf(t.stderr, "Error: %v\n", err)
+				t.writeError(ctx, err)
 				return nil, err
 			}
 			if helpAction != nil {
 				return t.executeAction(ctx, helpAction, nil, cmdArg)
 			}
 		}
-		return t.handleHelpCommand()
+		return t.handleHelpCommand(ctx)
 	}
 
 	targetAction, err := t.findAction(cmdArg)
 	if err != nil {
-		fmt.Fprintf(t.stderr, "Error: %v\n", err)
+		t.writeError(ctx, err)
 		return nil, err
 	}
 	if targetAction == nil {
 		targetAction = t.defaultAction()
 		if targetAction == nil {
-			fmt.Fprintf(t.stderr, "Error: unknown command %q\n\n", cmdArg)
+			unknownCommandErr := unknownCLICommandError(cmdArg)
+			t.writeError(ctx, unknownCommandErr)
+			fmt.Fprintln(t.stderr)
 			t.PrintHelp()
-			return nil, xerr.NotFound(fmt.Sprintf("command %q not found", cmdArg))
+			return nil, unknownCommandErr
 		}
 		if hasHelpFlag(t.args) {
 			t.PrintCommandHelp(targetAction)
@@ -150,7 +158,6 @@ func (t *Transport) Do(ctx context.Context, _ any) (any, error) {
 
 func (t *Transport) validateCommandBindings() error {
 	type owner struct {
-		name  string
 		index int
 	}
 
@@ -167,12 +174,12 @@ func (t *Transport) validateCommandBindings() error {
 			}
 			if cliBind.Default {
 				if cliBind.Command != "" || len(cliBind.Aliases) != 0 {
-					return xerr.BadRequest("tcli: default CLI binding cannot also declare a command or aliases")
+					return newCLIInputError(xerr.KindBadRequest, "default CLI binding cannot declare a command or aliases")
 				}
 				if defaultOwner != nil && defaultOwner.index != index {
-					return xerr.Conflict(fmt.Sprintf("tcli: default route is already bound to %q and also bound to %q", defaultOwner.name, act.Describe().Name))
+					return newCLIInputError(xerr.KindConflict, "multiple default CLI routes are configured")
 				}
-				defaultOwner = &owner{name: act.Describe().Name, index: index}
+				defaultOwner = &owner{index: index}
 				continue
 			}
 			for _, cmd := range append([]string{cliBind.Command}, cliBind.Aliases...) {
@@ -180,9 +187,9 @@ func (t *Transport) validateCommandBindings() error {
 					continue
 				}
 				if previous, exists := owners[cmd]; exists && previous.index != index {
-					return xerr.Conflict(fmt.Sprintf("tcli: command %q is already bound to %q and also bound to %q", cmd, previous.name, act.Describe().Name))
+					return cliCommandConflictError(cmd)
 				}
-				owners[cmd] = owner{name: act.Describe().Name, index: index}
+				owners[cmd] = owner{index: index}
 			}
 		}
 	}
@@ -190,7 +197,7 @@ func (t *Transport) validateCommandBindings() error {
 }
 
 // handleHelpCommand implements `app help [command]`.
-func (t *Transport) handleHelpCommand() (any, error) {
+func (t *Transport) handleHelpCommand(ctx context.Context) (any, error) {
 	if len(t.args) <= 1 {
 		t.PrintHelp()
 		return nil, nil //nolint:nilnil // one-shot CLI: help shown, no structured result to return
@@ -199,7 +206,7 @@ func (t *Transport) handleHelpCommand() (any, error) {
 	target := t.args[1]
 	act, err := t.findAction(target)
 	if err != nil {
-		fmt.Fprintf(t.stderr, "Error: %v\n", err)
+		t.writeError(ctx, err)
 		return nil, err
 	}
 	if act != nil {
@@ -207,9 +214,11 @@ func (t *Transport) handleHelpCommand() (any, error) {
 		return nil, nil //nolint:nilnil // one-shot CLI: help shown, no structured result to return
 	}
 
-	fmt.Fprintf(t.stderr, "Error: unknown command %q\n\n", target)
+	unknownCommandErr := unknownCLICommandError(target)
+	t.writeError(ctx, unknownCommandErr)
+	fmt.Fprintln(t.stderr)
 	t.PrintHelp()
-	return nil, xerr.NotFound(fmt.Sprintf("command %q not found", target))
+	return nil, unknownCommandErr
 }
 
 func hasHelpFlag(args []string) bool {
@@ -226,7 +235,9 @@ func (t *Transport) executeAction(ctx context.Context, targetAction action.AnyAc
 	ctx = withCLIInvocation(ctx, CLIInvocation{Command: command, Route: canonicalRoute(targetAction, command), Args: args})
 	ex, ok := targetAction.(action.Executable)
 	if !ok {
-		return nil, xerr.Internal("action is not executable")
+		err := xerr.Internal("action is not executable")
+		t.writeError(ctx, err)
+		return nil, err
 	}
 
 	requestSchema, hasRequestSchema := requestSchemaFromAction(targetAction)
@@ -239,12 +250,12 @@ func (t *Transport) executeAction(ctx context.Context, targetAction action.AnyAc
 
 	res, err := ex.ExecuteDecoded(ctx, decoder)
 	if err != nil {
-		fmt.Fprintf(t.stderr, "Error: %s\n", xerr.Sprint(err))
+		t.writeError(ctx, err)
 		return nil, err
 	}
 
 	if renderErr := t.renderResult(res); renderErr != nil {
-		fmt.Fprintf(t.stderr, "Error: %s\n", xerr.Sprint(renderErr))
+		t.writeError(ctx, renderErr)
 		return nil, renderErr
 	}
 
@@ -314,7 +325,7 @@ func (t *Transport) findAction(cmd string) (action.AnyAction, error) {
 			if cliBind, ok := b.(CLIBinding); ok {
 				if cliBind.Command == cmd || slices.Contains(cliBind.Aliases, cmd) {
 					if found != nil && found.Describe().Name != act.Describe().Name {
-						return nil, xerr.Conflict(fmt.Sprintf("tcli: command %q is already bound to %q and also bound to %q", cmd, found.Describe().Name, act.Describe().Name))
+						return nil, cliCommandConflictError(cmd)
 					}
 					found = act
 					break

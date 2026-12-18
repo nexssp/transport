@@ -184,7 +184,7 @@ func collectCLIValues(
 		}
 		index, exists := idx.fieldByFlag[key]
 		if !exists {
-			return nil, xerr.BadRequest("unknown flag: -" + key)
+			return nil, newCLIInputError(xerr.KindBadRequest, "unknown flag: -"+safeCLIText(key, maxCLIArgumentRunes))
 		}
 		parsed, consumed, resolveErr := resolveFlagValue(rawArgs, i, key, value, idx.boolFlags)
 		if resolveErr != nil {
@@ -207,7 +207,7 @@ func applyCLIPositionals(
 	positionalIndex := 0
 	for _, raw := range positionals {
 		if positionalIndex >= len(positionalFields) {
-			return xerr.BadRequest(fmt.Sprintf("unexpected positional argument %q", raw))
+			return newCLIInputError(xerr.KindBadRequest, "unexpected positional argument "+quoteCLIArgument(raw, maxCLIArgumentRunes))
 		}
 		fieldIndex := positionalFields[positionalIndex]
 		values[fieldIndex] = append(values[fieldIndex], raw)
@@ -224,13 +224,15 @@ func buildCLIPayload(schema CLIRequestSchema, values [][]string, present []bool)
 	for index, field := range schema.Fields {
 		if !present[index] {
 			if field.Required {
-				return nil, xerr.BadRequest(fmt.Sprintf("missing required CLI field %q", field.Name))
+				name := safeCLIIdentifier(field.Name, "field")
+				return nil, newCLIInputError(xerr.KindBadRequest, fmt.Sprintf("missing required field %q", name))
 			}
 			continue
 		}
 		value, err := parseCLIFieldValues(field, values[index])
 		if err != nil {
-			return nil, fmt.Errorf("cli: field %q: %w", field.Name, err)
+			name := safeCLIIdentifier(field.Name, "field")
+			return nil, newCLIInputError(xerr.KindBadRequest, fmt.Sprintf("invalid value for field %q: %v", name, err))
 		}
 		payload[field.Name] = value
 	}
@@ -292,23 +294,39 @@ func parseCLIValue(typeName, raw string) (any, error) {
 	case cliTypeString:
 		return raw, nil
 	case cliTypeBool:
-		return strconv.ParseBool(raw)
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, errors.New("invalid syntax")
+		}
+		return value, nil
 	case "int", cliTypeInt8, cliTypeInt16, cliTypeInt32, "int64":
 		bits := cliIntegerBits(typeName)
-		return strconv.ParseInt(raw, 10, bits)
+		value, err := strconv.ParseInt(raw, 10, bits)
+		if err != nil {
+			return nil, errors.New("invalid syntax")
+		}
+		return value, nil
 	case "uint", cliTypeUint8, cliTypeUint16, cliTypeUint32, "uint64":
 		bits := cliIntegerBits(typeName)
-		return strconv.ParseUint(raw, 10, bits)
+		value, err := strconv.ParseUint(raw, 10, bits)
+		if err != nil {
+			return nil, errors.New("invalid syntax")
+		}
+		return value, nil
 	case cliTypeFloat32, "float64":
 		bits := 64
 		if typeName == cliTypeFloat32 {
 			bits = 32
 		}
-		return strconv.ParseFloat(raw, bits)
+		value, err := strconv.ParseFloat(raw, bits)
+		if err != nil {
+			return nil, errors.New("invalid syntax")
+		}
+		return value, nil
 	default:
 		var decoded any
 		if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
-			return nil, fmt.Errorf("type %s expects a JSON value: %w", typeName, err)
+			return nil, errors.New("invalid JSON value")
 		}
 		return decoded, nil
 	}

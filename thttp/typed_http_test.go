@@ -354,6 +354,21 @@ func TestTypedRoute415(t *testing.T) {
 	}
 }
 
+func TestTypedRoute415DoesNotEchoContentTypeValue(t *testing.T) {
+	const contentTypeSentinel = "application/x-SECRET-CONTENT-TYPE"
+	act := actionpkg.New("typed.unsupported_header_secret", func(context.Context, formPostRequest) (legacyResponseBody, error) {
+		return legacyResponseBody{OK: true}, nil
+	}).Route(thttp.POST("/typed/unsupported-header-secret")).Build()
+
+	response := serveTypedAction(t, act, http.MethodPost, "/typed/unsupported-header-secret", "<data/>", contentTypeSentinel)
+	if response.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("status=%d body=%q, want 415", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), contentTypeSentinel) {
+		t.Fatalf("415 response echoed request Content-Type: %q", response.Body.String())
+	}
+}
+
 func TestTypedRoute415PreservesRequestID(t *testing.T) {
 	action := actionpkg.New("typed.unsupported_request_id", func(context.Context, formPostRequest) (legacyResponseBody, error) {
 		return legacyResponseBody{OK: true}, nil

@@ -23,7 +23,7 @@ func bindCLITarget(v any, rawArgs []string) error {
 			elem.SetString(strings.Join(rawArgs, " "))
 		}
 		if elem.Kind() == reflect.Interface && len(rawArgs) > 0 {
-			return xerr.BadRequest("cli: dynamic request has no CLI schema; declare @schema and set :request-schema=NAME")
+			return newCLIInputError(xerr.KindBadRequest, "cli: dynamic request has no CLI schema; declare @schema and set :request-schema=NAME")
 		}
 		return nil
 	}
@@ -57,7 +57,7 @@ func buildFieldIndex(typ reflect.Type) (tagToFieldIndex map[string]int, boolFiel
 		field := typ.Field(i)
 		for _, key := range fieldKeys(field) {
 			if previous, exists := tagToFieldIndex[key]; exists && previous != i {
-				return nil, nil, fmt.Errorf("cli: flag alias %q is assigned to both %q and %q", key, typ.Field(previous).Name, field.Name)
+				return nil, nil, newCLIInputError(xerr.KindConflict, "CLI flag aliases conflict")
 			}
 			tagToFieldIndex[key] = i
 			if field.Type.Kind() == reflect.Bool {
@@ -115,7 +115,7 @@ func parseRawArgs(
 
 		fieldIndex, ok := tagToFieldIndex[key]
 		if !ok {
-			return nil, nil, xerr.BadRequest("unknown flag: -" + key)
+			return nil, nil, newCLIInputError(xerr.KindBadRequest, "unknown flag: -"+safeCLIText(key, maxCLIArgumentRunes))
 		}
 
 		value, consumed, err := resolveFlagValue(rawArgs, i, key, valStr, boolFields)
@@ -168,7 +168,7 @@ func resolveFlagValue(
 	case i+1 < len(rawArgs) && (!strings.HasPrefix(rawArgs[i+1], "-") || isNegativeNumber(rawArgs[i+1])):
 		return rawArgs[i+1], 1, nil
 	default:
-		return "", 0, xerr.BadRequest(fmt.Sprintf("flag -%s requires a value", key))
+		return "", 0, newCLIInputError(xerr.KindBadRequest, fmt.Sprintf("flag -%s requires a value", safeCLIText(key, maxCLIArgumentRunes)))
 	}
 }
 
@@ -187,13 +187,15 @@ func applyFlags(elem reflect.Value, flagsMap map[int][]string) error {
 			if fieldVal.Type().Elem().Kind() == reflect.String {
 				fieldVal.Set(reflect.ValueOf(accumulateStrings(valList)))
 			} else if err := setSliceValues(fieldVal, valList); err != nil {
-				return fmt.Errorf("flag -%s: %w", elem.Type().Field(fieldIdx).Name, err)
+				name := safeCLIIdentifier(elem.Type().Field(fieldIdx).Name, "field")
+				return newCLIInputError(xerr.KindBadRequest, fmt.Sprintf("invalid value for field %q: %v", name, err))
 			}
 			continue
 		}
 
 		if err := setFieldValue(fieldVal, valList[len(valList)-1]); err != nil {
-			return fmt.Errorf("flag -%s: %w", elem.Type().Field(fieldIdx).Name, err)
+			name := safeCLIIdentifier(elem.Type().Field(fieldIdx).Name, "field")
+			return newCLIInputError(xerr.KindBadRequest, fmt.Sprintf("invalid value for field %q: %v", name, err))
 		}
 	}
 	return nil
@@ -271,7 +273,7 @@ func setFieldValue(f reflect.Value, val string) error {
 				return nil
 			}
 		}
-		return fmt.Errorf("invalid time format %q (expected RFC3339 or YYYY-MM-DD)", val)
+		return errors.New("invalid time format (expected RFC3339 or YYYY-MM-DD)")
 	}
 
 	switch f.Kind() { //nolint:exhaustive // default is a no-op for unsupported kinds
@@ -280,25 +282,25 @@ func setFieldValue(f reflect.Value, val string) error {
 	case reflect.Bool:
 		b, err := strconv.ParseBool(val)
 		if err != nil {
-			return err
+			return errors.New("invalid syntax")
 		}
 		f.SetBool(b)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		i, err := strconv.ParseInt(val, 10, 64)
 		if err != nil {
-			return err
+			return errors.New("invalid syntax")
 		}
 		f.SetInt(i)
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		u, err := strconv.ParseUint(val, 10, 64)
 		if err != nil {
-			return err
+			return errors.New("invalid syntax")
 		}
 		f.SetUint(u)
 	case reflect.Float32, reflect.Float64:
 		fl, err := strconv.ParseFloat(val, 64)
 		if err != nil {
-			return err
+			return errors.New("invalid syntax")
 		}
 		f.SetFloat(fl)
 	case reflect.Slice:

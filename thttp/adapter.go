@@ -1,9 +1,11 @@
 package thttp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -16,6 +18,7 @@ import (
 	"github.com/nexssp/kernel/xerr"
 
 	"github.com/nexssp/transport"
+	httpmiddleware "github.com/nexssp/transport/thttp/middleware"
 )
 
 var sequence atomic.Uint64
@@ -24,6 +27,7 @@ type AdapterConfig struct {
 	MaxBodyBytes        int64
 	GenerateExecutionID bool
 	Methods             []string
+	Logger              *slog.Logger
 }
 
 type AdapterOption func(*AdapterConfig)
@@ -34,6 +38,10 @@ func WithMaxBodyBytes(n int64) AdapterOption {
 			c.MaxBodyBytes = n
 		}
 	}
+}
+
+func WithAdapterLogger(logger *slog.Logger) AdapterOption {
+	return func(c *AdapterConfig) { c.Logger = logger }
 }
 
 func WithMethods(methods ...string) AdapterOption {
@@ -57,13 +65,17 @@ func HTTP[Req, Res any](act *action.BuiltAction[Req, Res], options ...AdapterOpt
 	}
 
 	return RequestIdentity(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actionLabel := ""
+		if act != nil {
+			actionLabel = actionName(act.GetMeta())
+		}
 		if !allowedMethod(r.Method, cfg.Methods) {
 			w.Header().Set("Allow", strings.Join(cfg.Methods, ", "))
-			writeErrorWithRequestID(w, r, xerr.MethodNotAllowed("method not allowed"), xctx.RequestIDFrom(r.Context()))
+			writeErrorWithRequestID(r.Context(), w, xerr.MethodNotAllowed("method not allowed"), xctx.RequestIDFrom(r.Context()), r, actionLabel, cfg.Logger)
 			return
 		}
 		if act == nil {
-			writeErrorWithRequestID(w, r, xerr.Internal("nil action"), xctx.RequestIDFrom(r.Context()))
+			writeErrorWithRequestID(r.Context(), w, xerr.Internal("nil action"), xctx.RequestIDFrom(r.Context()), r, actionLabel, cfg.Logger)
 			return
 		}
 
@@ -112,10 +124,12 @@ func HTTP[Req, Res any](act *action.BuiltAction[Req, Res], options ...AdapterOpt
 
 		result, err := act.ExecuteDecoded(ctx, decode)
 		if err != nil {
-			if decodeFailed || strings.Contains(err.Error(), "request body too large") {
-				err = xerr.BadRequest("invalid JSON payload", err)
+			if decodeFailed {
+				if !isMaxBytesError(err) {
+					err = xerr.BadRequest("invalid JSON payload", err)
+				}
 			}
-			writeErrorWithRequestID(w, r, err, requestID)
+			writeErrorWithRequestID(ctx, w, err, requestID, r, actionLabel, cfg.Logger)
 			return
 		}
 
@@ -124,15 +138,31 @@ func HTTP[Req, Res any](act *action.BuiltAction[Req, Res], options ...AdapterOpt
 	}))
 }
 
+// HTTPWithErrorPresenter builds the standalone adapter with an explicitly
+// configured presenter for already-sanitized internal error diagnostics. It
+// preserves AdapterConfig's existing public fields and the default HTTP wire
+// contract when presenter is nil or returns nil.
+func HTTPWithErrorPresenter[Req, Res any](act *action.BuiltAction[Req, Res], presenter ErrorPresenter, options ...AdapterOption) http.Handler {
+	handler := HTTP(act, options...)
+	return httpmiddleware.WithErrorPresenterContext(presenter)(handler)
+}
+
 func allowedMethod(method string, methods []string) bool {
 	return slices.Contains(methods, method)
 }
 
-func writeErrorWithRequestID(w http.ResponseWriter, _ *http.Request, err error, requestID string) {
-	appErr := xerr.From(err)
-	status := transport.MapToHTTPStatus(appErr.Kind)
-	response := appErr.Public(requestID)
+func isMaxBytesError(err error) bool {
+	maxBytesErr, matched := errors.AsType[*http.MaxBytesError](err)
+	return matched && maxBytesErr != nil
+}
+
+func writeErrorWithRequestID(ctx context.Context, w http.ResponseWriter, err error, requestID string, request *http.Request, actionLabel string, logger *slog.Logger) {
+	status, err := normalizeBodyLimitError(err, http.StatusRequestEntityTooLarge)
+	presenter, _ := httpmiddleware.ErrorPresenterFromContext(ctx)
+	response, _ := presentHTTPError(ctx, err, requestID, status, presenter, logger, httpErrorLogAttrsForStatus(status, actionLabel, request, err)...)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(response) //nolint:errcheck // response write failure is terminal
+	if encodeErr := json.NewEncoder(w).Encode(response); encodeErr != nil {
+		loggerOrDefault(logger).ErrorContext(ctx, "thttp: write HTTP adapter error response", correlatedHTTPErrorLogAttrs(ctx, actionLabel, encodeErr, requestID)...)
+	}
 }

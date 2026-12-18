@@ -25,7 +25,7 @@ type unsupportedContentTypeError struct {
 }
 
 func (err *unsupportedContentTypeError) Error() string {
-	return fmt.Sprintf("unsupported or malformed Content-Type %q; supported types: %s", err.contentType, supportedRequestContentTypes)
+	return "unsupported or malformed Content-Type; supported types: " + supportedRequestContentTypes
 }
 
 func requestMediaType(request *http.Request) (string, error) {

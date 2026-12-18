@@ -220,7 +220,7 @@ func TestBinder_ValidationErrors(t *testing.T) {
 		{
 			name:        "Unknown Command",
 			args:        []string{"non_existent_command"},
-			errContains: "not found",
+			errContains: `unknown command "non_existent_command"`,
 		},
 	}
 
@@ -330,7 +330,7 @@ func TestBinderRejectsAliasCollisionsAndUsesArgumentOrder(t *testing.T) {
 		cli := tcli.New(tcli.WithArgs("alias-collision", "--shared=value"), tcli.WithOutput(&stdout, &stderr))
 		cli.Mount([]action.AnyAction{act})
 		_, err := cli.Do(context.Background(), nil)
-		if err == nil || !strings.Contains(err.Error(), `flag alias "shared"`) {
+		if err == nil || !strings.Contains(err.Error(), "CLI flag aliases conflict") {
 			t.Fatalf("collision error = %v, want duplicate alias rejection", err)
 		}
 	})

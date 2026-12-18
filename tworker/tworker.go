@@ -72,6 +72,12 @@ func New(options ...Options) *Transport {
 		if option.OnStatus != nil {
 			cfg.OnStatus = option.OnStatus
 		}
+		if option.Logger != nil {
+			cfg.Logger = option.Logger
+		}
+		if option.DiagnosticExtractor != nil {
+			cfg.DiagnosticExtractor = option.DiagnosticExtractor
+		}
 	}
 	return &Transport{options: cfg}
 }
@@ -143,7 +149,7 @@ func (t *Transport) runWorker(ctx context.Context, w *workerInstance) {
 			return
 		}
 		t.publish(WorkerStatus{Action: name, State: StateRunning, Interval: w.interval, LastCycleAt: lastCycle, ConsecutiveErrors: failures})
-		result, err := t.safeExecute(ctx, w)
+		result, err := t.execute(ctx, w)
 		lastCycle = time.Now().UTC()
 		if ctx.Err() != nil {
 			t.publish(WorkerStatus{Action: name, State: StateStopped, Interval: w.interval, LastCycleAt: lastCycle, ConsecutiveErrors: failures})
@@ -158,11 +164,15 @@ func (t *Transport) runWorker(ctx context.Context, w *workerInstance) {
 			}
 			delay := t.options.Backoff(failures)
 			if delay < 0 {
-				slog.ErrorContext(ctx, "worker backoff policy returned a negative duration; stopping worker", "action", name, "backoff", delay)
+				t.logger().ErrorContext(ctx, "worker backoff policy returned a negative duration; stopping worker", "action", name, "backoff", delay)
 				t.publish(WorkerStatus{Action: name, State: StateStopped, Interval: w.interval, LastCycleAt: lastCycle, ConsecutiveErrors: failures})
 				return
 			}
-			slog.WarnContext(ctx, "worker cycle failed; backing off", "action", name, "error_type", fmt.Sprintf("%T", err), "backoff", delay)
+			t.logger().WarnContext(ctx, "worker cycle failed; backing off",
+				"action", name,
+				"error_type", fmt.Sprintf("%T", err),
+				"backoff", delay,
+			)
 			if !wait(ctx, delay) {
 				t.publish(WorkerStatus{Action: name, State: StateStopped, Interval: w.interval, LastCycleAt: lastCycle, ConsecutiveErrors: failures})
 				return
@@ -182,28 +192,26 @@ func (t *Transport) runWorker(ctx context.Context, w *workerInstance) {
 	}
 }
 
-func (t *Transport) safeExecute(ctx context.Context, w *workerInstance) (value any, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("worker action panic: %v", recovered)
-		}
-	}()
-	return t.execute(ctx, w)
-}
-
-func (t *Transport) execute(ctx context.Context, w *workerInstance) (any, error) {
+func (t *Transport) execute(ctx context.Context, w *workerInstance) (value any, err error) {
 	runCtx, scope, release := xctx.NewScope(ctx)
 	defer release()
 
 	scope.RequestID = "wrk_" + uuid.NewString()
 	scope.Endpoint = workerName(w.meta)
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = workerPanicError{panicType: fmt.Sprintf("%T", recovered)}
+			value = nil
+			t.logWorkerError(runCtx, w, err)
+		}
+	}()
 
-	value, err := w.act.ExecuteDecoded(runCtx, nil)
+	value, err = w.act.ExecuteDecoded(runCtx, nil)
 	if err == nil {
 		return value, nil
 	}
 	if errors.Is(err, action.ErrLocked) {
-		slog.DebugContext(runCtx, "worker_skipped_not_leader", "action", workerName(w.meta))
+		t.logger().DebugContext(runCtx, "worker_skipped_not_leader", "action", workerName(w.meta))
 		return value, nil
 	}
 	t.logWorkerError(runCtx, w, err)
@@ -216,7 +224,7 @@ func (t *Transport) publish(status WorkerStatus) {
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			slog.Error("worker_status_observer_panicked", "panic", fmt.Sprintf("%v", recovered))
+			t.logger().Error("worker_status_observer_panicked", "panic_type", fmt.Sprintf("%T", recovered))
 		}
 	}()
 	t.options.OnStatus(status)
@@ -258,7 +266,38 @@ func (t *Transport) logWorkerError(ctx context.Context, w *workerInstance, err e
 	w.errMu.Unlock()
 
 	if suppressed > 0 {
-		slog.WarnContext(ctx, "worker_failed_summary", "action", workerName(w.meta), "suppressed", suppressed, "window", workerErrQuiet)
+		t.logger().WarnContext(ctx, "worker_failed_summary", "action", workerName(w.meta), "suppressed", suppressed, "window", workerErrQuiet)
 	}
-	slog.ErrorContext(ctx, "worker_failed", "action", workerName(w.meta), "error_type", msg)
+	t.logger().ErrorContext(ctx, "worker_failed", t.workerFailureAttrs(ctx, w, err)...)
+}
+
+type workerPanicError struct {
+	panicType string
+}
+
+func (err workerPanicError) Error() string { return "worker action panicked" }
+
+func (t *Transport) workerFailureAttrs(ctx context.Context, worker *workerInstance, err error) []any {
+	attrs := []any{"action", workerName(worker.meta), "error_type", fmt.Sprintf("%T", err)}
+	if requestID := xctx.RequestIDFrom(ctx); requestID != "" {
+		attrs = append(attrs, "request_id", requestID)
+	}
+	var panicErr workerPanicError
+	if errors.As(err, &panicErr) && panicErr.panicType != "" {
+		attrs = append(attrs, "panic_type", panicErr.panicType)
+	}
+	if t.options.DiagnosticExtractor != nil {
+		diagnostic, ok := t.options.DiagnosticExtractor(ctx, err)
+		if ok {
+			attrs = append(attrs, "diagnostic", diagnostic)
+		}
+	}
+	return attrs
+}
+
+func (t *Transport) logger() *slog.Logger {
+	if t.options.Logger != nil {
+		return t.options.Logger
+	}
+	return slog.Default()
 }

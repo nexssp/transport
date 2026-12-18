@@ -12,6 +12,7 @@ import (
 	"github.com/nexssp/flow/runner"
 	"github.com/nexssp/kernel/action"
 
+	"github.com/nexssp/transport/internal/flowutil"
 	"github.com/nexssp/transport/tcli"
 )
 
@@ -198,7 +199,7 @@ func requestSchemasFromContext(ctx context.Context) map[string]tcli.CLIRequestSc
 }
 
 func Library(cfg Config) action.Library {
-	opts := []tcli.Option{}
+	opts := []tcli.Option{tcli.WithDiagnosticExtractor(flowutil.TransportDiagnosticOf)}
 	if cfg.Executable != "" {
 		opts = append(opts, tcli.WithExecutable(cfg.Executable))
 	}

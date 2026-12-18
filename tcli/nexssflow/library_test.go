@@ -167,7 +167,7 @@ func TestListenPropagatesTransportFailure(t *testing.T) {
 	if got != nil {
 		t.Fatalf("listenTriggerAction() result = %#v, want nil on failure", got)
 	}
-	if !strings.Contains(err.Error(), `command "missing" not found`) {
+	if !strings.Contains(err.Error(), `unknown command "missing"`) {
 		t.Fatalf("listenTriggerAction() error = %v, want missing-command failure", err)
 	}
 }

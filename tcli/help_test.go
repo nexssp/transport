@@ -74,25 +74,42 @@ func TestHelp_RoutingAndFlagDiscovery(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected error for unknown help topic")
 		}
-		if !strings.Contains(stderr.String(), `unknown command "unknown-topic"`) {
-			t.Fatalf("expected unknown topic error, got:\n%s", stderr.String())
+		if !strings.Contains(stderr.String(), `NotFound: unknown command "unknown-topic"`) {
+			t.Fatalf("expected actionable unknown-topic error, got:\n%s", stderr.String())
 		}
 	})
 
-	t.Run("Help with unknown topic returns error", func(t *testing.T) {
+	t.Run("Unknown root command returns safe error", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		cli := tcli.New(
-			tcli.WithArgs("help", "unknown-topic"),
+			tcli.WithArgs("unknown-topic"),
 			tcli.WithOutput(&stdout, &stderr),
 		)
 		cli.Mount([]action.AnyAction{testAct})
 
 		_, err := cli.Do(context.Background(), nil)
 		if err == nil {
-			t.Fatal("expected error for unknown help topic")
+			t.Fatal("expected error for unknown root command")
 		}
-		if !strings.Contains(stderr.String(), `unknown command "unknown-topic"`) {
-			t.Fatalf("expected unknown topic error, got:\n%s", stderr.String())
+		if !strings.Contains(stderr.String(), `NotFound: unknown command "unknown-topic"`) {
+			t.Fatalf("expected actionable unknown-command error, got:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("Unknown command escapes controls and bounds long tokens", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		command := "bad\x1b[31m\n" + strings.Repeat("x", 400)
+		cli := tcli.New(tcli.WithArgs(command), tcli.WithOutput(&stdout, &stderr))
+		_, err := cli.Do(context.Background(), nil)
+		if err == nil {
+			t.Fatal("expected error for unknown root command")
+		}
+		firstLine, _, _ := strings.Cut(stderr.String(), "\n")
+		if strings.ContainsAny(firstLine, "\x1b\r") || len(firstLine) > 500 {
+			t.Fatalf("unknown command line is unsafe or unbounded: %q", firstLine)
+		}
+		if !strings.Contains(firstLine, `\x1b`) || !strings.Contains(firstLine, `\n`) || !strings.Contains(firstLine, "…") {
+			t.Fatalf("unknown command line lacks visible escapes/truncation: %q", firstLine)
 		}
 	})
 }

@@ -41,7 +41,7 @@ type Config struct {
 // invocation. It is useful when the host chooses its bind address at runtime.
 // Positive MaxBodyBytes and RateLimitRPS values override the bundle settings;
 // a negative RateLimitRPS disables a bundle-level rate limit, while zero leaves
-// it unchanged.
+// it unchanged. A nil ErrorPresenter preserves the generic public HTTP errors.
 type RuntimeConfig struct {
 	Addr              string
 	ReadHeaderTimeout time.Duration
@@ -53,6 +53,7 @@ type RuntimeConfig struct {
 	RateLimitBurst    int
 	ActionFilter      func(action.AnyAction) bool
 	Middlewares       []func(http.Handler) http.Handler
+	ErrorPresenter    thttp.ErrorPresenter
 }
 
 var runtimeConfigKey = xctx.NewKey[RuntimeConfig]("transport.thttp.runtime_config")
@@ -128,6 +129,7 @@ func newListenerServer(cfg Config, runtime RuntimeConfig, addr string) (*thttp.T
 
 	options := []thttp.Option{
 		thttp.WithListenerReadyMetadata(cfg.ServiceID, cfg.AdvertisedURL),
+		thttp.WithErrorPresenter(runtime.ErrorPresenter),
 		thttp.WithReadHeaderTimeout(readHeaderTimeout),
 		thttp.WithReadTimeout(readTimeout),
 		thttp.WithWriteTimeout(writeTimeout),

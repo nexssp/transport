@@ -9,6 +9,7 @@ import (
 	"github.com/nexssp/flow/compiler/contracts"
 	"github.com/nexssp/kernel/action"
 
+	"github.com/nexssp/transport/internal/flowutil"
 	"github.com/nexssp/transport/tworker"
 )
 
@@ -32,7 +33,11 @@ func Bundle(_ map[string]string) compiler.Bundle {
 
 func Library() action.Library {
 	listenTrigger := action.New("tworker.listen", func(ctx context.Context, workload any) (any, error) {
-		tr := tworker.New(tworker.OptionsFromContext(ctx))
+		options := tworker.OptionsFromContext(ctx)
+		if options.DiagnosticExtractor == nil {
+			options.DiagnosticExtractor = flowutil.TransportDiagnosticOf
+		}
+		tr := tworker.New(options)
 		actionsToMount, fallbackName, ok := resolveWorkerWorkload(ctx, workload)
 		if !ok {
 			return nil, errors.New("tworker.listen: no explicit workload and no usable action resolver in context")

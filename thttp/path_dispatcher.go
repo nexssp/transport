@@ -14,16 +14,17 @@ import (
 
 type pathDispatcher struct {
 	codec    codec.Codec
+	logger   *slog.Logger
 	routes   map[string]http.Handler
 	methods  []string
 	wildcard http.Handler
 }
 
-func newPathDispatcher(responseCodec codec.Codec) *pathDispatcher {
+func newPathDispatcher(responseCodec codec.Codec, logger *slog.Logger) *pathDispatcher {
 	if responseCodec == nil {
 		responseCodec = codec.Default
 	}
-	return &pathDispatcher{codec: responseCodec, routes: make(map[string]http.Handler)}
+	return &pathDispatcher{codec: responseCodec, logger: logger, routes: make(map[string]http.Handler)}
 }
 
 func (dispatcher *pathDispatcher) add(method string, handler http.Handler) {
@@ -48,7 +49,7 @@ func (t *Transport) registerRoute(path, method string, handler http.Handler) {
 	pattern := formatPattern("", path)
 	dispatcher, exists := t.routes[pattern]
 	if !exists {
-		dispatcher = newPathDispatcher(t.codec)
+		dispatcher = newPathDispatcher(t.codec, t.loggerForRequest())
 		t.routes[pattern] = dispatcher
 		t.mux.Handle(pattern, dispatcher)
 	}
@@ -80,7 +81,7 @@ func (dispatcher *pathDispatcher) ServeHTTP(writer http.ResponseWriter, request 
 	writer.Header().Set("Content-Type", dispatcher.codec.ContentType())
 	writer.WriteHeader(transport.MapToHTTPStatus(xerr.KindMethodNotAllowed))
 	if err := dispatcher.codec.NewEncoder(writer).Encode(xerr.MethodNotAllowed("method not allowed").Public(requestID)); err != nil {
-		slog.ErrorContext(request.Context(), "thttp: write 405 response", "error", err, "request_id", requestID)
+		loggerOrDefault(dispatcher.logger).ErrorContext(request.Context(), "thttp: write 405 response", correlatedHTTPErrorLogAttrs(request.Context(), "", err, requestID)...)
 	}
 }
 

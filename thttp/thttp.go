@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"slices"
@@ -37,6 +38,8 @@ type Transport struct {
 	broadcaster       StreamBroadcaster
 	idemStore         action.IdempotencyStore
 	codec             codec.Codec
+	errorPresenter    ErrorPresenter
+	logger            *slog.Logger
 	maxBodyBytes      int64
 	bodyLimitStatus   int
 	maxIdemRespBytes  int
@@ -83,6 +86,29 @@ func WithCodec(c codec.Codec) Option {
 			t.codec = c
 		}
 	}
+}
+
+// WithErrorPresenter installs an explicit presenter for sanitized diagnostics
+// on internal typed, streaming, and raw action errors. The default nil presenter
+// leaves the public Kernel error envelope unchanged. The same presenter is made
+// available to middleware.Recovery when that middleware is installed.
+func WithErrorPresenter(presenter ErrorPresenter) Option {
+	return func(t *Transport) {
+		t.errorPresenter = presenter
+	}
+}
+
+// WithLogger sets the logger used for HTTP transport failures. Nil retains the
+// standard slog default.
+func WithLogger(logger *slog.Logger) Option {
+	return func(t *Transport) { t.logger = logger }
+}
+
+func (t *Transport) loggerForRequest() *slog.Logger {
+	if t.logger != nil {
+		return t.logger
+	}
+	return slog.Default()
 }
 
 func WithIdempotencyStore(store action.IdempotencyStore) Option {
@@ -208,6 +234,9 @@ func (t *Transport) Handler() http.Handler {
 	var h http.Handler = t.mux
 	for _, m := range slices.Backward(t.mdws) {
 		h = m(h)
+	}
+	if t.errorPresenter != nil {
+		h = httpmiddleware.WithErrorPresenterContext(t.errorPresenter)(h)
 	}
 	h = httpmiddleware.RequestBodyLimit(t.maxBodyBytes, t.bodyLimitStatus)(h)
 	return RequestIdentity(h)

@@ -239,7 +239,7 @@ func TestParseCLIRequest_RequiredAndUnknown(t *testing.T) {
 	t.Run("missing required field", func(t *testing.T) {
 		t.Parallel()
 		_, err := parseCLIRequest([]string{"--count", "3"}, schema)
-		ktest.RequireStringContains(t, err.Error(), "missing required CLI field")
+		ktest.RequireStringContains(t, err.Error(), `missing required field "name"`)
 	})
 
 	t.Run("present required field", func(t *testing.T) {
