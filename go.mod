@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/google/uuid v1.6.0
-	github.com/nexssp/flow v0.128.5
+	github.com/nexssp/flow v0.128.10
 	github.com/nexssp/kernel v1.1.1
 	github.com/robfig/cron/v3 v3.0.1
 	golang.org/x/sync v0.25.0
