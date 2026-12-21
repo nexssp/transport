@@ -25,6 +25,9 @@ import (
 // ─────────────────────────────────────────────────────────────────────
 
 type schemaCLIRequest struct {
+	Target   string   `json:"target"`
+	Ext      string   `json:"ext"`
+	NoTests  bool     `json:"no_tests"`
 	Targets  []string `json:"targets"`
 	Tests    bool     `json:"tests"`
 	MaxLines int      `json:"max_lines"`
@@ -733,5 +736,59 @@ func TestSchemaCLI_UnknownFlag_IsBadRequest(t *testing.T) {
 	}
 	if kind := xerr.KindFrom(got.err); kind != xerr.KindBadRequest {
 		t.Errorf("KindFrom(error) = %v, want KindBadRequest\nerror: %v", kind, got.err)
+	}
+}
+
+func TestSchemaCLI_NamedTypedPipelineSignature(t *testing.T) {
+	const source = `
+@schema TypedPackConfig struct {
+  Targets []string ` + "`json:\"targets\" cli:\"target,targets,t\" usage:\"source paths to include\" validate:\"required\"`" + `
+  Tests bool ` + "`json:\"tests\" cli:\"tests\" usage:\"include tests\"`" + `
+  MaxLines int ` + "`json:\"max_lines\" cli:\"max-lines,L\" usage:\"maximum source lines\"`" + `
+}
+
+@pipeline pack(pack_input: !TypedPackConfig)
+  :cli="pack:Package source context"
+  probe.capture
+@end
+
+tcli.listen
+`
+	got := runSchemaFlow(t, source, "pack", "-t", "./src", "--tests", "--max-lines", "17")
+	requireSuccess(t, got)
+	requireTargets(t, got.captured.Targets, []string{"./src"})
+	if !got.captured.Tests {
+		t.Errorf("Tests = false, want true")
+	}
+	if got.captured.MaxLines != 17 {
+		t.Errorf("MaxLines = %d, want 17", got.captured.MaxLines)
+	}
+}
+
+func TestSchemaCLI_NamedTypedPipelineDefaultsAndScalarFlags(t *testing.T) {
+	const source = `
+@schema TypedPackConfig struct {
+  Target string ` + "`json:\"target\" cli:\"target,t\" usage:\"source root\" default:\".\"`" + `
+  Ext string ` + "`json:\"ext\" cli:\"ext,e\" usage:\"file extensions\" default:\"\"`" + `
+  NoTests bool ` + "`json:\"no_tests\" cli:\"no-tests\" usage:\"exclude test files\" default:\"true\"`" + `
+}
+
+@pipeline pack(pack_input: !TypedPackConfig)
+  :cli="pack:Package source context"
+  probe.capture
+@end
+
+tcli.listen
+`
+	got := runSchemaFlow(t, source, "pack", "--target", "spec/fixtures", "--ext", "txt")
+	requireSuccess(t, got)
+	if got.captured.Target != "spec/fixtures" {
+		t.Errorf("Target = %q, want spec/fixtures", got.captured.Target)
+	}
+	if got.captured.Ext != "txt" {
+		t.Errorf("Ext = %q, want txt", got.captured.Ext)
+	}
+	if !got.captured.NoTests {
+		t.Errorf("NoTests = false, want schema default true")
 	}
 }

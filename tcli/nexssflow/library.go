@@ -125,6 +125,33 @@ func collectRequestSchemasFromMeta(meta map[string]any, namespace string, reques
 		}
 		requestSchemas[canonicalName] = requestSchema
 	}
+	for _, signature := range compiler.PipelineSignaturesFromMap(meta) {
+		if signature.Input.Name == "" {
+			continue
+		}
+		canonicalName := qualifiedPipelineActionName(namespace, signature.Name)
+		if _, exists := requestSchemas[canonicalName]; exists {
+			continue
+		}
+		if signature.Input.Array {
+			return fmt.Errorf("tcli: pipeline %q uses array request schema %q; CLI binding supports object request schemas only", signature.Name, signature.Input.Name)
+		}
+		if _, duplicate := duplicateSchemas[signature.Input.Name]; duplicate {
+			return fmt.Errorf("tcli: pipeline %q references @schema %q, which is declared more than once in its source module", signature.Name, signature.Input.Name)
+		}
+		schema, ok := schemas[signature.Input.Name]
+		if !ok {
+			return fmt.Errorf("tcli: pipeline %q references undeclared @schema %q", signature.Name, signature.Input.Name)
+		}
+		requestSchema, err := CLIRequestSchemaFromFlowSchema(schema)
+		if err != nil {
+			return fmt.Errorf("tcli: pipeline %q: %w", signature.Name, err)
+		}
+		if _, exists := requestSchemas[canonicalName]; exists {
+			return fmt.Errorf("tcli: pipeline action %q already has a request-schema binding", canonicalName)
+		}
+		requestSchemas[canonicalName] = requestSchema
+	}
 	for _, imported := range compiler.SourceImports(meta) {
 		childNamespace := imported.Namespace
 		if namespace != "" {
