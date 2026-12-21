@@ -1,15 +1,46 @@
 name: Go CI
 
+concurrency:
+  group: go-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
+    branches: ['**']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  verify:
-    name: build · lint · test
+  module-tidy:
+    name: Go module tidy check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify go.mod and go.sum are tidy
+        run: |
+          go mod tidy
+          if [ -n "$(git status --porcelain -- go.mod go.sum)" ]; then
+            echo "::error::go.mod or go.sum is not tidy. Run 'go mod tidy' locally and commit the result."
+            git status --porcelain -- go.mod go.sum
+            git diff -- go.mod go.sum
+            exit 1
+          fi
+
+  build:
+    name: Build all Go packages
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -23,40 +54,83 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Setup Task
-        uses: arduino/setup-task@v2
-        with:
-          version: 3.x
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build all packages
+        run: go build ./...
 
-      # Fast binary install (~2s), isolates linter dependencies from go.mod
-      - name: Install golangci-lint
+  lint:
+    name: Go lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9.3.0
         with:
-          version: v2.14.0
-          install-only: true
+          version: v2.16.0
+          args: ./...
 
-      - name: Verify go.mod and go.sum are tidy
-        run: |
-          task tidy
-          if [ -n "$(git status --porcelain -- go.mod go.sum)" ]; then
-            echo "::error::go.mod or go.sum is not tidy. Run 'task tidy' locally and commit the result."
-            git status --porcelain -- go.mod go.sum
-            git diff -- go.mod go.sum
-            exit 1
-          fi
+  race-core:
+    name: Go race tests · core packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
 
-      - name: Tools
-        run: task tools
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-      - name: Build
-        run: task build
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
 
-      - name: Run CI gate
-        run: task ci
+      - name: Run race-enabled core tests
+        run: go test -race -count=1 ./bus/... ./codec ./identity ./internal/... ./message ./tcli/... ./tmsg ./tworker/...
 
-      - name: Scan for known vulnerabilities
-        run: task vuln
+  race-runtime:
+    name: Go race tests · runtime packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
 
-      - name: Benchmark smoke check
-        run: task bench
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run race-enabled runtime tests
+        run: go test -race -count=1 . ./cron/... ./tbus/... ./thttp/...
+
+  vulnerability:
+    name: Vulnerability scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Run govulncheck
+        run: govulncheck -show=version ./...

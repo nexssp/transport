@@ -89,42 +89,58 @@ func collectRequestSchemasFromMeta(meta map[string]any, namespace string, reques
 		}
 		schemas[schema.Name] = schema
 	}
+	if err := collectLegacyRequestSchemas(meta, namespace, schemas, duplicateSchemas, requestSchemas); err != nil {
+		return err
+	}
+	if err := collectTypedRequestSchemas(meta, namespace, schemas, duplicateSchemas, requestSchemas); err != nil {
+		return err
+	}
+	return collectImportedRequestSchemas(meta, namespace, requestSchemas)
+}
+
+func collectLegacyRequestSchemas(
+	meta map[string]any,
+	namespace string,
+	schemas map[string]flowschema.Schema,
+	duplicateSchemas map[string]struct{},
+	requestSchemas map[string]tcli.CLIRequestSchema,
+) error {
 	pipelineModifiers, _ := meta["pipeline_modifiers"].(map[string][]string)
 	for pipelineName, modifiers := range pipelineModifiers {
-		hasCLI, schemaName := false, ""
-		for _, raw := range modifiers {
-			key, value, hasValue := strings.Cut(raw, "=")
-			if !hasValue {
-				continue
-			}
-			switch strings.TrimSpace(key) {
-			case "cli", "cli-root":
-				hasCLI = true
-			case "request-schema":
-				schemaName = strings.TrimSpace(value)
-			}
-		}
+		hasCLI, schemaName := legacyCLIRequestSchema(modifiers)
 		if !hasCLI || schemaName == "" {
 			continue
 		}
-		if _, duplicate := duplicateSchemas[schemaName]; duplicate {
-			return fmt.Errorf("tcli: pipeline %q references @schema %q, which is declared more than once in its source module", pipelineName, schemaName)
+		if err := addRequestSchema(pipelineName, namespace, schemaName, schemas, duplicateSchemas, requestSchemas); err != nil {
+			return err
 		}
-
-		schema, ok := schemas[schemaName]
-		if !ok {
-			return fmt.Errorf("tcli: pipeline %q references undeclared @schema %q", pipelineName, schemaName)
-		}
-		requestSchema, err := CLIRequestSchemaFromFlowSchema(schema)
-		if err != nil {
-			return fmt.Errorf("tcli: pipeline %q: %w", pipelineName, err)
-		}
-		canonicalName := qualifiedPipelineActionName(namespace, pipelineName)
-		if _, exists := requestSchemas[canonicalName]; exists {
-			return fmt.Errorf("tcli: pipeline action %q already has a request-schema binding", canonicalName)
-		}
-		requestSchemas[canonicalName] = requestSchema
 	}
+	return nil
+}
+
+func legacyCLIRequestSchema(modifiers []string) (hasCLI bool, schemaName string) {
+	for _, raw := range modifiers {
+		key, value, hasValue := strings.Cut(raw, "=")
+		if !hasValue {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "cli", "cli-root":
+			hasCLI = true
+		case "request-schema":
+			schemaName = strings.TrimSpace(value)
+		}
+	}
+	return hasCLI, schemaName
+}
+
+func collectTypedRequestSchemas(
+	meta map[string]any,
+	namespace string,
+	schemas map[string]flowschema.Schema,
+	duplicateSchemas map[string]struct{},
+	requestSchemas map[string]tcli.CLIRequestSchema,
+) error {
 	for _, signature := range compiler.PipelineSignaturesFromMap(meta) {
 		if signature.Input.Name == "" {
 			continue
@@ -136,22 +152,39 @@ func collectRequestSchemasFromMeta(meta map[string]any, namespace string, reques
 		if signature.Input.Array {
 			return fmt.Errorf("tcli: pipeline %q uses array request schema %q; CLI binding supports object request schemas only", signature.Name, signature.Input.Name)
 		}
-		if _, duplicate := duplicateSchemas[signature.Input.Name]; duplicate {
-			return fmt.Errorf("tcli: pipeline %q references @schema %q, which is declared more than once in its source module", signature.Name, signature.Input.Name)
+		if err := addRequestSchema(signature.Name, namespace, signature.Input.Name, schemas, duplicateSchemas, requestSchemas); err != nil {
+			return err
 		}
-		schema, ok := schemas[signature.Input.Name]
-		if !ok {
-			return fmt.Errorf("tcli: pipeline %q references undeclared @schema %q", signature.Name, signature.Input.Name)
-		}
-		requestSchema, err := CLIRequestSchemaFromFlowSchema(schema)
-		if err != nil {
-			return fmt.Errorf("tcli: pipeline %q: %w", signature.Name, err)
-		}
-		if _, exists := requestSchemas[canonicalName]; exists {
-			return fmt.Errorf("tcli: pipeline action %q already has a request-schema binding", canonicalName)
-		}
-		requestSchemas[canonicalName] = requestSchema
 	}
+	return nil
+}
+
+func addRequestSchema(
+	pipelineName, namespace, schemaName string,
+	schemas map[string]flowschema.Schema,
+	duplicateSchemas map[string]struct{},
+	requestSchemas map[string]tcli.CLIRequestSchema,
+) error {
+	if _, duplicate := duplicateSchemas[schemaName]; duplicate {
+		return fmt.Errorf("tcli: pipeline %q references @schema %q, which is declared more than once in its source module", pipelineName, schemaName)
+	}
+	schema, ok := schemas[schemaName]
+	if !ok {
+		return fmt.Errorf("tcli: pipeline %q references undeclared @schema %q", pipelineName, schemaName)
+	}
+	requestSchema, err := CLIRequestSchemaFromFlowSchema(schema)
+	if err != nil {
+		return fmt.Errorf("tcli: pipeline %q: %w", pipelineName, err)
+	}
+	canonicalName := qualifiedPipelineActionName(namespace, pipelineName)
+	if _, exists := requestSchemas[canonicalName]; exists {
+		return fmt.Errorf("tcli: pipeline action %q already has a request-schema binding", canonicalName)
+	}
+	requestSchemas[canonicalName] = requestSchema
+	return nil
+}
+
+func collectImportedRequestSchemas(meta map[string]any, namespace string, requestSchemas map[string]tcli.CLIRequestSchema) error {
 	for _, imported := range compiler.SourceImports(meta) {
 		childNamespace := imported.Namespace
 		if namespace != "" {
